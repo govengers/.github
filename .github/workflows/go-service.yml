@@ -9,8 +9,9 @@
 # Hot path mode, with hot-path-seconds above 0 (standards TST-018): a pull request or a push to the default branch
 # is a hot path run. The image is built beside the checks (pull requests: every platform exported, nothing pushed;
 # pushes: pushed by digest, untagged), and the image job only tags and attests that digest once every check passed.
-# check judges the run from its start to check's last step against hot-path-seconds (at most 600, 60 s less on a
-# pull request) and warns over the warm and cold budgets. Jobs that run the repository's code time out after 10 minutes on a
+# check judges the run time of the hot path, without the time its jobs waited for runners, against hot-path-seconds
+# (at most 600, 60 s less on a pull request), reports the queue time beside it and warns over the warm and cold
+# budgets. Jobs that run the repository's code time out after 10 minutes on a
 # hot path run and after 60 on any other run; the lint, recipe and browser jobs carry their green-run records.
 #
 # Contract with the calling repo: the justfile recipes of go-library.yml (govengers/standards templates/service),
@@ -633,11 +634,12 @@ jobs:
           enabled "build, attest and push the image" "$EXPECT_IMAGE" "$IMAGE"
           exit "$failed"
 
-      # The hot path cap (TST-018), judged inside the required check, so a pull request over it cannot merge. The
-      # span runs from the run's start to the verdict below: every queue, the image job's turn and this job's own
-      # runner count. A re-run attempt is judged anew only when every expected job ran again; otherwise the verdict
-      # of the attempt before stands (design S15). A cancelled run gets no verdict: its time is not the pipeline's,
-      # and check fails it anyway.
+      # The hot path cap (TST-018), judged inside the required check, so a pull request over it cannot merge. It
+      # judges the run time of the path from the run's start to the verdict below: the longest of the jobs beside
+      # each other, the tag job, this job; the time any of them waited for a runner, and the run's wait for its
+      # first job, is reported as information, not judged (the owner's decision of 05.12.2026). A re-run attempt
+      # is judged anew only when every expected job ran again; otherwise the verdict of the attempt before stands
+      # (design S15). A cancelled run gets no verdict: its time is not the pipeline's, and check fails it anyway.
       - name: Hot path budget
         if: ${{ !cancelled() && (inputs.hot-path-seconds > 0 && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))) }}
         uses: actions/github-script@v9
@@ -684,27 +686,47 @@ jobs:
             const elapsed = () => Math.floor((now() - Date.parse(startedAt)) / 1000)
             const kind = env.TEST_CACHE === 'cold' || env.IMAGE_CACHE === 'cold' ? 'cold' : 'warm'
 
-            // 3. The summary: a breach reads as "the pipeline grew" or as "the runners were busy". A job carried into
-            // a re-run keeps its old timestamps, so a negative queue time shows as a dash.
-            const rows = jobs.filter((job) => job.conclusion !== 'skipped').map((job) => {
-              const queued = job.created_at && job.started_at ? seconds(job.created_at, job.started_at) : -1
-              const ran = job.started_at && job.completed_at ? seconds(job.started_at, job.completed_at) : '-'
-              return `| ${job.name} | ${job.runner_name || '-'} | ${queued >= 0 ? queued : '-'} | ${ran} |`
-            })
+            // This call's jobs: their names carry the caller's prefix of this check job (found by its runner), so a
+            // second call of the workflow in the same run is never evidence.
+            const self = jobs.find((job) => job.status === 'in_progress' && job.runner_name === env.RUNNER_NAME && job.name.endsWith(CHECK))
+            const prefix = self ? self.name.slice(0, -CHECK.length) : null
+            if (prefix === null) core.warning(`hot path: this check job is not in the attempt's jobs; matching job names by their end`)
+            const named = (job, name) => (prefix === null ? job.name.endsWith(` / ${name}`) : job.name === prefix + name)
+
+            // 3. Run time and queue time (TST-018 caps the run time; the queue is information). A job runs from
+            // started_at to completed_at and waited from created_at to started_at; a job carried into a re-run keeps
+            // its old timestamps, so its negative queue time shows as a dash and counts as none. The path runs through
+            // the longest of the jobs beside each other, then the tag job when it ran, then this job up to now. Its
+            // queue adds the time before the run's first job was created (the run waited for its turn) and the waits
+            // of the jobs on the path.
+            const ran = (job) => (job.started_at && job.completed_at ? seconds(job.started_at, job.completed_at) : -1)
+            const waited = (job) => (job.created_at && job.started_at ? seconds(job.created_at, job.started_at) : -1)
+            const ours = jobs.filter((job) => prefix === null || job.name.startsWith(prefix))
+            const after = ['build, attest and push the image', 'publish badges', 'pipeline budget', CHECK]
+            const beside = ours.filter((job) => job.conclusion !== 'skipped' && ran(job) >= 0 && !after.some((name) => named(job, name)))
+            const longest = beside.reduce((top, job) => (top === null || ran(job) > ran(top) ? job : top), null)
+            const tag = ours.find((job) => named(job, 'build, attest and push the image') && job.conclusion !== 'skipped' && ran(job) >= 0)
+            const pathRun = () => (longest ? ran(longest) : 0) + (tag ? ran(tag) : 0) +
+              (self?.started_at ? Math.max(0, Math.floor((now() - Date.parse(self.started_at)) / 1000)) : 0)
+            const created = ours.filter((job) => job.created_at).map((job) => Date.parse(job.created_at))
+            const beforeJobs = created.length > 0 ? Math.max(0, Math.floor((Math.min(...created) - Date.parse(startedAt)) / 1000)) : 0
+            const pathQueued = beforeJobs + [longest, tag, self].reduce((sum, job) => sum + (job && waited(job) > 0 ? waited(job) : 0), 0)
+
+            // The summary: a breach reads as "the pipeline grew", the queue as "the runners were busy".
+            const rows = jobs.filter((job) => job.conclusion !== 'skipped').map((job) =>
+              `| ${job.name} | ${job.runner_name || '-'} | ${waited(job) >= 0 ? waited(job) : '-'} | ${ran(job) >= 0 ? ran(job) : '-'} |`)
             const table = ['| Job | Runner | Queued s | Ran s |', '|-----|--------|---------:|------:|', ...rows,
-              `| **hot path** (${kind} caches, attempt ${attempt}) | | | **${elapsed()}** |`, ''].join('\n')
+              `| **hot path** (${kind} caches, attempt ${attempt}) | | **${pathQueued}** | **${pathRun()}** |`, ''].join('\n')
             core.info(table)
             await core.summary.addRaw(table, true).write()
+            const queueLine = `Queued on the hot path: ${pathQueued} s (${beforeJobs} s before the first job, the rest waiting for runners); ` +
+              `${elapsed()} s from the run's start. Information, not a limit (TST-018).`
+            core.info(queueLine)
+            await core.summary.addRaw(queueLine + '\n\n', true).write()
 
             // 4. A re-run attempt is complete only when every expected job ran in it: each need that was not skipped,
-            // one job per recipe and per browser shard, each started at or after the attempt's start. Jobs are this
-            // invocation's: their names carry the caller's prefix of this check job (found by its runner), so a second
-            // call of the workflow in the same run is never evidence.
+            // one job per recipe and per browser shard, each started at or after the attempt's start.
             if (attempt > 1) {
-              const self = jobs.find((job) => job.status === 'in_progress' && job.runner_name === env.RUNNER_NAME && job.name.endsWith(CHECK))
-              const prefix = self ? self.name.slice(0, -CHECK.length) : null
-              if (prefix === null) core.warning(`hot path: this check job is not in the attempt's jobs; matching job names by their end`)
-              const named = (job, name) => (prefix === null ? job.name.endsWith(` / ${name}`) : job.name === prefix + name)
               const shards = Number(env.BROWSER_SHARDS)
               const names = {
                 lint: ['lint, vulncheck'],
@@ -745,11 +767,11 @@ jobs:
             const margin = Number(env.MARGIN_PERCENT)
             const limit = Math.floor(budget * (100 + margin) / 100)
             const failures = []
-            const took = elapsed() // the last sample: only the end of this job lies behind it
-            if (took > cap) failures.push(`hot path: ${took} s, over the cap of ${cap} s (TST-018)`)
+            const took = pathRun() // the last sample: only the end of this job lies behind it
+            if (took > cap) failures.push(`hot path: ${took} s run (cap ${cap} s), ${pathQueued} s queued (TST-018)`)
             const over = budget > 0 && took > limit
-            if (over) core.warning(`budget: the pipeline took ${took} s, over its ${kind} budget of ${budget} s plus ${margin} %; a warning, the cap of ${cap} s is the limit`)
-            const verdict = `Hot path ${took} s: cap ${cap} s` +
+            if (over) core.warning(`budget: the pipeline ran ${took} s, over its ${kind} budget of ${budget} s plus ${margin} %; a warning, the cap of ${cap} s is the limit`)
+            const verdict = `Hot path ${took} s run, ${pathQueued} s queued: cap ${cap} s on the run` +
               (budget > 0 ? `, ${kind} budget ${budget} s, warning above ${limit} s (+${margin} %)${over ? ': over it, a warning' : ''}` : '') + '.'
             core.info(verdict)
             await core.summary.addRaw(verdict, true).write()

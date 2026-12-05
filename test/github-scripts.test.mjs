@@ -48,9 +48,18 @@ const success = { result: 'success', outputs: {} }
 const skipped = { result: 'skipped', outputs: {} }
 const prNeeds = { lint: success, test: success, e2e: success, typescript: skipped, recipes: success, browser: success, 'image-build': success, image: skipped }
 
-// now: GitHub's clock (the date header); local: the runner's, which may be skewed.
+// This check job, in progress on its runner; checkRun adds it to the current attempt when a test does not.
+const self = (start) => job('check / lint, test, e2e, vulncheck', start, { created_at: at(start - 1), status: 'in_progress', runner_name: 'fuji-check', completed_at: null })
+
+// now: GitHub's clock (the date header); local: the runner's, which may be skewed. The check job starts 5 s after
+// the attempt's last job ended, unless the test brings its own.
 function checkRun({ attempts, needs = prNeeds, event = 'pull_request', now, local = now, env = {} }) {
   const attempt = Math.max(...Object.keys(attempts).map(Number))
+  const current = attempts[attempt]
+  if (!current.jobs.some((j) => j.status === 'in_progress')) {
+    const ends = current.jobs.filter((j) => j.completed_at).map((j) => (Date.parse(j.completed_at) - T0) / 1000)
+    attempts = { ...attempts, [attempt]: { ...current, jobs: [...current.jobs, self(Math.max(0, ...ends) + 5)] } }
+  }
   const github = {
     rest: { actions: {
       getWorkflowRunAttempt: async ({ attempt_number: n }) => {
@@ -88,28 +97,50 @@ test('hot path: unreadable jobs fail with the actions: read hint', async () => {
   assert.match(log.failed[0], /^hot path: the run's jobs are not readable .*; the caller must grant actions: read$/)
 })
 
-test('hot path: a pull request is capped 60 s below a push', async () => {
+// allJobs(0) run 30 s each from second 5 (created at 3), the check job from 40 (created at 39): the run time at now
+// is 30 + now - 40, the queue 3 s before the first job, 2 s of the longest job and 1 s of the check job.
+const runAt = (seconds) => seconds - 30 + 40
+
+test('hot path: a pull request is capped 60 s below a push, on the run time', async () => {
   const attempts = { 1: { started: 0, readable: true, jobs: allJobs(0) } }
-  assert.deepEqual((await checkRun({ attempts, now: 540 })).failed, [])
-  assert.deepEqual((await checkRun({ attempts, now: 541 })).failed, ['hot path: 541 s, over the cap of 540 s (TST-018)'])
-  assert.deepEqual((await checkRun({ attempts, now: 600, event: 'push' })).failed, [])
-  assert.deepEqual((await checkRun({ attempts, now: 601, event: 'push' })).failed, ['hot path: 601 s, over the cap of 600 s (TST-018)'])
+  assert.deepEqual((await checkRun({ attempts, now: runAt(540) })).failed, [])
+  assert.deepEqual((await checkRun({ attempts, now: runAt(541) })).failed, ['hot path: 541 s run (cap 540 s), 6 s queued (TST-018)'])
+  assert.deepEqual((await checkRun({ attempts, now: runAt(600), event: 'push' })).failed, [])
+  assert.deepEqual((await checkRun({ attempts, now: runAt(601), event: 'push' })).failed, ['hot path: 601 s run (cap 600 s), 6 s queued (TST-018)'])
+})
+
+test('hot path: the queue is reported and never counts against the cap', async () => {
+  // Every job waited 800 s for a runner and the run 500 s for its first job; each ran 30 s.
+  const waiting = allJobs(500).map((j) => job(j.name.replace(/^service \/ /, ''), 1305, { created_at: at(505) }))
+  const attempts = { 1: { started: 0, readable: true, jobs: [...waiting, self(1600)].map((j) => (j.status ? { ...j, created_at: at(1335) } : j)) } }
+  const log = await checkRun({ attempts, now: 1700 })
+  assert.deepEqual(log.failed, [], '130 s run')
+  assert.match(log.summary, /\| \*\*hot path\*\* \(warm caches, attempt 1\) \| \| \*\*1570\*\* \| \*\*130\*\* \|/)
+  assert.match(log.summary, /Queued on the hot path: 1570 s \(505 s before the first job, the rest waiting for runners\); 1700 s from the run's start\. Information, not a limit \(TST-018\)\./)
+  assert.match(log.summary, /Hot path 130 s run, 1570 s queued: cap 540 s on the run\./)
+})
+
+test('hot path: the path runs through the longest job beside the others, then the tag job', async () => {
+  const jobs = [...allJobs(0), job('unit tests', 5, { completed_at: at(205) }), job('build, attest and push the image', 210, { created_at: at(206), completed_at: at(260) })]
+  const log = await checkRun({ attempts: { 1: { started: 0, readable: true, jobs } }, needs: { ...prNeeds, image: success }, event: 'push', now: 300 })
+  // 200 s unit tests + 50 s tag job + 35 s of this job (from 265); queued 3 + 2 + 4 + 1
+  assert.match(log.summary, /Hot path 285 s run, 10 s queued: cap 600 s on the run\./)
 })
 
 test('hot path: the early warning of the run kind warns and never fails; the cap fails', async () => {
   const attempts = { 1: { started: 0, readable: true, jobs: allJobs(0) } }
   const budgets = { WARM_BUDGET: '300', COLD_BUDGET: '480' }
-  const within = await checkRun({ attempts, now: 360, env: budgets })
+  const within = await checkRun({ attempts, now: runAt(360), env: budgets })
   assert.deepEqual([within.failed, within.warnings], [[], []])
-  const over = await checkRun({ attempts, now: 361, env: budgets })
+  const over = await checkRun({ attempts, now: runAt(361), env: budgets })
   assert.deepEqual(over.failed, [])
-  assert.deepEqual(over.warnings, ['budget: the pipeline took 361 s, over its warm budget of 300 s plus 20 %; a warning, the cap of 540 s is the limit'])
+  assert.deepEqual(over.warnings, ['budget: the pipeline ran 361 s, over its warm budget of 300 s plus 20 %; a warning, the cap of 540 s is the limit'])
   assert.match(over.summary, /warm budget 300 s, warning above 360 s \(\+20 %\): over it, a warning\./)
-  const cold = await checkRun({ attempts, now: 361, env: { ...budgets, IMAGE_CACHE: 'cold' } })
+  const cold = await checkRun({ attempts, now: runAt(361), env: { ...budgets, IMAGE_CACHE: 'cold' } })
   assert.deepEqual([cold.failed, cold.warnings], [[], []])
-  const both = await checkRun({ attempts, now: 590, env: { ...budgets, TEST_CACHE: 'cold' } })
-  assert.deepEqual(both.failed, ['hot path: 590 s, over the cap of 540 s (TST-018)'])
-  assert.deepEqual(both.warnings, ['budget: the pipeline took 590 s, over its cold budget of 480 s plus 20 %; a warning, the cap of 540 s is the limit'])
+  const both = await checkRun({ attempts, now: runAt(590), env: { ...budgets, TEST_CACHE: 'cold' } })
+  assert.deepEqual(both.failed, ['hot path: 590 s run (cap 540 s), 6 s queued (TST-018)'])
+  assert.deepEqual(both.warnings, ['budget: the pipeline ran 590 s, over its cold budget of 480 s plus 20 %; a warning, the cap of 540 s is the limit'])
 })
 
 test('hot path: the summary lists runner, queue and run seconds, a dash for a carried job', async () => {
@@ -117,7 +148,7 @@ test('hot path: the summary lists runner, queue and run seconds, a dash for a ca
   const log = await checkRun({ attempts: { 1: { started: 0, readable: true, jobs } }, now: 200 })
   assert.match(log.summary, /\| service \/ lint, vulncheck \| fuji-1 \| 2 \| 30 \|/)
   assert.match(log.summary, /\| service \/ unit tests \| fuji-1 \| - \| 30 \|/)
-  assert.match(log.summary, /\| \*\*hot path\*\* \(warm caches, attempt 1\) \| \| \| \*\*200\*\* \|/)
+  assert.match(log.summary, /\| \*\*hot path\*\* \(warm caches, attempt 1\) \| \| \*\*6\*\* \| \*\*185\*\* \|/)
 })
 
 test('hot path: a re-run in which every expected job ran again is judged anew', async () => {
@@ -126,7 +157,7 @@ test('hot path: a re-run in which every expected job ran again is judged anew', 
     2: { started: 1000, readable: true, jobs: allJobs(1000) },
   }
   assert.deepEqual((await checkRun({ attempts, now: 1300 })).failed, [])
-  assert.deepEqual((await checkRun({ attempts, now: 1600 })).failed, ['hot path: 600 s, over the cap of 540 s (TST-018)'])
+  assert.deepEqual((await checkRun({ attempts, now: 1600 })).failed, ['hot path: 590 s run (cap 540 s), 6 s queued (TST-018)'])
 })
 
 test('hot path: a partial re-run repeats the verdict of the attempt before', async () => {
@@ -166,8 +197,8 @@ test('hot path: expected jobs follow the needs, a skipped need expects nothing',
 
 test('hot path: the verdict takes GitHub\'s clock, not a skewed runner clock', async () => {
   const attempts = { 1: { started: 0, readable: true, jobs: allJobs(0) } }
-  assert.deepEqual((await checkRun({ attempts, now: 500, local: 900 })).failed, [])
-  assert.deepEqual((await checkRun({ attempts, now: 600, local: 100 })).failed, ['hot path: 600 s, over the cap of 540 s (TST-018)'])
+  assert.deepEqual((await checkRun({ attempts, now: runAt(500), local: runAt(900) })).failed, [])
+  assert.deepEqual((await checkRun({ attempts, now: runAt(600), local: runAt(100) })).failed, ['hot path: 600 s run (cap 540 s), 6 s queued (TST-018)'])
 })
 
 test('hot path: with two calls of the workflow, only this call\'s jobs and verdict count', async () => {
@@ -182,6 +213,33 @@ test('hot path: with two calls of the workflow, only this call\'s jobs and verdi
   // Every job of this call ran again: judged anew, whatever the other call did.
   const complete = { ...attempts, 2: { started: 1000, readable: true, jobs: [...allJobs(1000), self] } }
   assert.deepEqual((await checkRun({ attempts: complete, now: 1100 })).failed, [])
+})
+
+// Six pull request runs of a service on busy self-hosted runners (test/fixtures/hot-path-runs.json: the jobs as the
+// API listed them, runner names replaced, the check job as it was while its step ran). Their wall time was
+// 635 to 2217 s, mostly queue: the run time is what the cap judges.
+test('hot path: real runs on busy runners are judged on their run time, their queue reported', async () => {
+  const runs = JSON.parse(readFileSync(new URL('./fixtures/hot-path-runs.json', import.meta.url), 'utf8'))
+  const expected = { '#89': [313, 322], '#80': [366, 529], '#85': [282, 566], '#88': [412, 1301], '#87': [482, 1025], '#82': [329, 1888] }
+  for (const [name, { run_started_at, now, jobs }] of Object.entries(runs)) {
+    const github = {
+      rest: { actions: {
+        getWorkflowRunAttempt: async () => ({ headers: { date: new Date(now).toUTCString() }, data: { run_started_at } }),
+        listJobsForWorkflowRunAttempt: 'listJobsForWorkflowRunAttempt',
+      } },
+      paginate: async () => jobs,
+    }
+    const log = await run(hotPath, {
+      github, context: { repo: { owner: 'govengers', repo: 'builder' }, runId: 1, eventName: 'pull_request' }, now: Date.parse(now),
+      env: {
+        RUNNER_NAME: 'check-runner', GITHUB_RUN_ATTEMPT: '1', HOT_PATH_SECONDS: '600', WARM_BUDGET: '300', COLD_BUDGET: '480', MARGIN_PERCENT: '20',
+        TEST_CACHE: 'warm', IMAGE_CACHE: 'warm', NEEDS: JSON.stringify(prNeeds), RECIPES: '["ci-checks"]', BROWSER_SHARDS: '1',
+      },
+    })
+    const [ran, queued] = expected[name]
+    assert.match(log.summary, new RegExp(`Hot path ${ran} s run, ${queued} s queued: cap 540 s on the run`), name)
+    assert.deepEqual(log.failed, [], `${name}: ${ran} s run is within the cap`)
+  }
 })
 
 // The nightly alert.

@@ -1,7 +1,8 @@
 name: CI
 
 # The govengers service pipeline (go-service.yml): every pull request and push to the default branch runs the hot
-# path, capped at 10 minutes from the run's start to the pushed image (hot-path-seconds, TST-018); the cap is the one
+# path, its run time capped at 10 minutes from the run's start to the pushed image, the wait for runners reported
+# beside it (hot-path-seconds, TST-018); the cap is the one
 # hard time limit, the budgets below only warn. Nightly, on demand (Actions, Run workflow) and on v* tags: every test,
 # uncached; a red nightly or dispatched run opens an issue for the logins in CI_ALERT_ASSIGNEES (TST-021).
 on:
@@ -26,7 +27,7 @@ jobs:
     with:
       image: ghcr.io/${{ github.repository }}
       full: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
-      hot-path-seconds: 600 # fails a push over 10 minutes and a pull request over 9; the image is built beside the checks
+      hot-path-seconds: 600 # fails a push that ran over 10 minutes and a pull request over 9; the image is built beside the checks
       # bun-version: "1.4.4" # a frontend: Bun in every job and `just test-typescript`
       # recipes: '["generate-check", "db-check"]' # extra recipes, one job each
       # browser: ui-e2e # with a frontend: the browser journeys the change needs (TST-020)
