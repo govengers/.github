@@ -57,8 +57,8 @@ first attempt's verdict stands in its own run.
 
 The budget job is frozen as it is: a caller without `hot-path-seconds` keeps its job, span, runner and
 verdict. With `hot-path-seconds` the job does not run; the budgets and the cap are judged by the last step
-of `check` instead (S15), where the budgets only warn and the cap fails. Its span runs from `run_started_at` to that step, so it covers the queue of
-`check` and, on a push, the tag job; the cap is `hot-path-seconds`, which the workflow refuses above the org
+of `check` instead (S15), where the budgets only warn and the cap fails. It judges the run time of the path from `run_started_at` to that step,
+`check` and, on a push, the tag job included; the queue on that path is reported, not judged; the cap is `hot-path-seconds`, which the workflow refuses above the org
 limit of 600 s, minus 60 s on a pull request. A re-run there is judged anew when every expected job ran
 again, and repeats the verdict of the attempt before when only some did and that attempt was green. `check` declares no permissions
 for the same reason as the budget job.
@@ -183,8 +183,12 @@ verdict already blocks the merge. The YAML anchor of the first job carries the e
 The cap is a step of `check`, the one check branch protection requires, not a job of its own: a pull
 request over the cap cannot merge without a new required check, and no job can be skipped around it. The
 step reads the run attempt and its jobs from the API, writes a table of runner, queue and run seconds per
-job, and samples the elapsed time once more as its last statement before the verdict, so only the end of
-the job lies behind the span. Its clock is GitHub's (the date header of the API's response plus the time
+job, and samples its own run time once more as its last statement before the verdict, so only the end of
+the job lies behind the span. The cap judges run time only: the longest of the jobs beside each other, the
+tag job when it ran, and `check` itself. Queue time, the waits of those jobs for a runner and the run's wait
+for its first job, is reported in the summary and the verdict's message but never judged: on shared
+self-hosted runners it measures the runners' load, not the pipeline, and it hid a growing pipeline under a
+fourfold overrun (the owner's decision of 05.12.2026). Its clock is GitHub's (the date header of the API's response plus the time
 passed since), so a self-hosted runner with a skewed clock does not move the verdict. Evidence of a re-run
 is taken only from this call's jobs: their names carry the caller's prefix of the check job itself. A re-run attempt is complete only when every expected job (each need that was
 not skipped, one per recipe and per shard) started at or after the attempt's start; a partial attempt
